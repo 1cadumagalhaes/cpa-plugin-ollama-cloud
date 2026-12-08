@@ -26,3 +26,11 @@ Build locally with `make`. The Linux shared objects are emitted to `dist/`.
 - No end-to-end load against a running CLIProxyAPI management panel was performed.
 - Ollama's usage series has no documented schema in the supplied response description; this plugin validates its envelope and exposes its range metadata alongside quota lines, but does not interpret per-day usage totals.
 - API key configuration UI behavior and environment substitution depend on the host deployment and have not been verified.
+
+### v0.1.1 — credencial de api-key
+
+O host só entrega o `HTTPClient` para providers que o plugin declara em
+`QuotaDescribe.SupportedProviders`, e a credencial de `openai-compatibility: ollama-cloud`
+aparece como `openai-compatible-ollama-cloud` — sem esse nome, o fetch falhava com
+`host HTTP client is unavailable`. Agora os dois nomes são declarados e, quando o host
+não fornece client (credencial api-key), o plugin usa um client próprio com timeout.

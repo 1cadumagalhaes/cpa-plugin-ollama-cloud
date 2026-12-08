@@ -22,9 +22,11 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"strings"
 	"sync/atomic"
+	"time"
 	"unsafe"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi"
@@ -34,11 +36,14 @@ import (
 
 const (
 	pluginID      = "ollama-cloud-quota"
-	pluginVersion = "0.1.0"
+	pluginVersion = "0.1.1"
 	pluginName    = "Ollama Cloud Quota"
 	providerID    = "ollama-cloud"
+	// O host nomeia o grupo `openai-compatibility: <name>` assim, e é o provider
+	// da credencial api-key que carrega o auth_index.
+	compatibleProviderID = "openai-compatible-ollama-cloud"
 	baseURL       = "https://ollama.com"
-	userAgent     = "cpa-plugin-ollama-cloud/0.1.0"
+	userAgent     = "cpa-plugin-ollama-cloud/0.1.1"
 )
 
 type config struct {
@@ -144,7 +149,7 @@ func dispatch(method string, raw []byte) ([]byte, error) {
 	case pluginabi.MethodQuotaIdentifier:
 		return envelope(map[string]string{"identifier": providerID}, nil)
 	case pluginabi.MethodQuotaDescribe:
-		return envelope(pluginapi.QuotaDescribeResponse{SupportedProviders: []string{providerID, pluginID}, DisplayName: "Ollama Cloud", SupportsReset: false}, nil)
+		return envelope(pluginapi.QuotaDescribeResponse{SupportedProviders: []string{providerID, pluginID, compatibleProviderID}, DisplayName: "Ollama Cloud", SupportsReset: false}, nil)
 	case pluginabi.MethodQuotaFetch:
 		return fetch(raw)
 	case pluginabi.MethodQuotaReset:
@@ -209,10 +214,12 @@ func fetch(raw []byte) ([]byte, error) {
 	if key == "" {
 		return nil, fmt.Errorf("plugin config api_key is required")
 	}
-	if req.HTTPClient == nil {
-		return nil, fmt.Errorf("host HTTP client is unavailable")
+	client := req.HTTPClient
+	if client == nil {
+		// Credencial de api-key não recebe host client; a chamada é nossa.
+		client = localClient{}
 	}
-	balanceBody, err := getJSON(req.HTTPClient, baseURL+"/api/balance", key, c.UserAgent)
+	balanceBody, err := getJSON(client, baseURL+"/api/balance", key, c.UserAgent)
 	if err != nil {
 		return nil, err
 	}
@@ -220,7 +227,7 @@ func fetch(raw []byte) ([]byte, error) {
 	if err = json.Unmarshal(balanceBody, &b); err != nil {
 		return nil, fmt.Errorf("parse Ollama balance: %w", err)
 	}
-	usageBody, err := getJSON(req.HTTPClient, baseURL+"/api/usage?range=30d", key, c.UserAgent)
+	usageBody, err := getJSON(client, baseURL+"/api/usage?range=30d", key, c.UserAgent)
 	if err != nil {
 		return nil, err
 	}
@@ -239,6 +246,35 @@ func fetch(raw []byte) ([]byte, error) {
 func windowBucket(name string, w quotaWindow) pluginapi.QuotaBucket {
 	return pluginapi.QuotaBucket{Window: name, RemainingFraction: w.RemainingPercent / 100, ResetTime: w.ResetsAt, Description: fmt.Sprintf("%.1f%% remaining", w.RemainingPercent)}
 }
+type localClient struct{}
+
+func (localClient) Do(ctx context.Context, r pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {
+	req, err := http.NewRequestWithContext(ctx, r.Method, r.URL, nil)
+	if err != nil {
+		return pluginapi.HTTPResponse{}, err
+	}
+	for k, vs := range r.Headers {
+		for _, v := range vs {
+			req.Header.Add(k, v)
+		}
+	}
+	resp, err := (&http.Client{Timeout: 20 * time.Second}).Do(req)
+	if err != nil {
+		return pluginapi.HTTPResponse{}, err
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return pluginapi.HTTPResponse{}, err
+	}
+	return pluginapi.HTTPResponse{StatusCode: resp.StatusCode, Body: body}, nil
+}
+
+// DoStream não é usado: quota é request/resposta simples.
+func (localClient) DoStream(context.Context, pluginapi.HTTPRequest) (pluginapi.HTTPStreamResponse, error) {
+	return pluginapi.HTTPStreamResponse{}, fmt.Errorf("streaming não suportado")
+}
+
 func getJSON(client pluginapi.HostHTTPClient, url, key, ua string) ([]byte, error) {
 	headers := make(http.Header)
 	headers.Set("Authorization", "Bearer "+key)

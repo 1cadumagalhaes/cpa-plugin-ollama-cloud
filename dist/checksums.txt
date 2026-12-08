@@ -1,2 +1,2 @@
-a43a7e30135c4a3bb3b7083109cc700c47ce02f6e90bddf7b9e680662d679106  ollama-cloud-quota_0.1.0_linux_amd64.zip
-9690cea925afd30837818c64959cdc23e30873457fbb66ea407817e75b96c220  ollama-cloud-quota_0.1.0_linux_arm64.zip
+1512bf654a0ae8b4c68b068e8781b4d25874c8853e3b5d935fad0f8bcf04aba2  ollama-cloud-quota_0.1.1_linux_amd64.zip
+3ca97a56b8f307d9b5876cb0107de51937e996ee2a9a93ed57cef5bd54e6e472  ollama-cloud-quota_0.1.1_linux_arm64.zip
