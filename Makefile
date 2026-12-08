@@ -1,5 +1,5 @@
 PLUGIN_ID := ollama-cloud-quota
-VERSION := 0.1.0
+VERSION := 0.2.0
 OUT := dist
 
 .PHONY: all clean linux linux-amd64 linux-arm64

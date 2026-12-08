@@ -23,6 +23,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"strings"
 	"sync/atomic"
@@ -36,21 +37,33 @@ import (
 
 const (
 	pluginID      = "ollama-cloud-quota"
-	pluginVersion = "0.1.1"
-	pluginName    = "Ollama Cloud Quota"
+	pluginVersion = "0.2.0"
+	pluginName    = "Ollama Cloud"
 	providerID    = "ollama-cloud"
 	// O host nomeia o grupo `openai-compatibility: <name>` assim, e é o provider
 	// da credencial api-key que carrega o auth_index.
 	compatibleProviderID = "openai-compatible-ollama-cloud"
-	baseURL       = "https://ollama.com"
-	userAgent     = "cpa-plugin-ollama-cloud/0.1.1"
+	baseURL              = "https://ollama.com"
+	userAgent            = "cpa-plugin-ollama-cloud/0.2.0"
 )
 
 type config struct {
-	Enabled   bool   `yaml:"enabled"`
-	APIKey    string `yaml:"api_key"`
-	UserAgent string `yaml:"user_agent"`
+	Enabled   bool         `yaml:"enabled"`
+	APIKey    string       `yaml:"api_key"`
+	Models    []ModelEntry `yaml:"models"`
+	BaseURL   string       `yaml:"base_url"`
+	UserAgent string       `yaml:"user_agent"`
 }
+
+// effectiveBaseURL is the Ollama Cloud base URL for the auth and executor paths.
+// The quota paths keep using baseURL directly and are unaffected by base_url.
+func (c config) effectiveBaseURL() string {
+	if trimmed := strings.TrimRight(strings.TrimSpace(c.BaseURL), "/"); trimmed != "" {
+		return trimmed
+	}
+	return baseURL
+}
+
 type lifeReq struct {
 	ConfigYAML []byte `json:"config_yaml"`
 }
@@ -58,7 +71,13 @@ type registration struct {
 	SchemaVersion uint32             `json:"schema_version"`
 	Metadata      pluginapi.Metadata `json:"metadata"`
 	Capabilities  struct {
-		QuotaProvider bool `json:"quota_provider"`
+		QuotaProvider         bool     `json:"quota_provider"`
+		AuthProvider          bool     `json:"auth_provider"`
+		ModelProvider         bool     `json:"model_provider"`
+		Executor              bool     `json:"executor"`
+		ExecutorModelScope    string   `json:"executor_model_scope"`
+		ExecutorInputFormats  []string `json:"executor_input_formats"`
+		ExecutorOutputFormats []string `json:"executor_output_formats"`
 	} `json:"capabilities"`
 }
 
@@ -82,6 +101,9 @@ func configure(raw []byte) error {
 		c.UserAgent = userAgent
 	}
 	active.Store(c)
+	if len(assembleModels(c)) == 0 {
+		log.Printf("[%s] no models configured: model.static publishes an empty catalog, so Ollama Cloud models stay invisible to the host. Configure plugins.configs.%s.models to list them (names must match the Ollama Cloud catalog).", pluginID, pluginID)
+	}
 	return nil
 }
 func current() config {
@@ -120,7 +142,7 @@ func cliproxyPluginCall(m *C.char, req *C.uint8_t, n C.size_t, out *C.cliproxy_b
 	}
 	result, err := dispatch(C.GoString(m), b)
 	if err != nil {
-		return writeError(out, "plugin_error", err.Error())
+		return writeResult(out, errorEnvelope(err))
 	}
 	return writeResult(out, result)
 }
@@ -143,9 +165,40 @@ func dispatch(method string, raw []byte) ([]byte, error) {
 		r := registration{SchemaVersion: pluginabi.SchemaVersion}
 		r.Metadata = pluginapi.Metadata{Name: pluginName, Version: pluginVersion, Author: "1cadumagalhaes", GitHubRepository: "https://github.com/1cadumagalhaes/cpa-plugin-ollama-cloud"}
 		r.Capabilities.QuotaProvider = true
+		r.Capabilities.AuthProvider = true
+		r.Capabilities.ModelProvider = true
+		r.Capabilities.Executor = true
+		// "both": serve the configured static catalog and auth-bound models.
+		r.Capabilities.ExecutorModelScope = string(pluginapi.ExecutorModelScopeStatic)
+		r.Capabilities.ExecutorInputFormats = []string{"chat-completions"}
+		r.Capabilities.ExecutorOutputFormats = []string{"chat-completions"}
 		return envelope(r, nil)
 	case pluginabi.MethodPluginQuiesce, pluginabi.MethodPluginShutdown:
 		return envelope(struct{}{}, nil)
+	case pluginabi.MethodAuthIdentifier:
+		return authIdentifier()
+	case pluginabi.MethodAuthParse:
+		return authParse(raw)
+	case pluginabi.MethodAuthLoginStart:
+		return authStart(raw)
+	case pluginabi.MethodAuthLoginPoll:
+		return authPoll(raw)
+	case pluginabi.MethodAuthRefresh:
+		return authRefresh(raw)
+	case pluginabi.MethodModelStatic:
+		return modelStatic(raw)
+	case pluginabi.MethodModelForAuth:
+		return modelForAuth(raw)
+	case pluginabi.MethodExecutorIdentifier:
+		return envelope(map[string]string{"identifier": providerID}, nil)
+	case pluginabi.MethodExecutorExecute:
+		return execute(raw)
+	case pluginabi.MethodExecutorExecuteStream:
+		return executeStream(raw)
+	case pluginabi.MethodExecutorCountTokens:
+		return nil, &pluginError{Code: pluginabi.ErrorCodeNotImplemented, Message: "count_tokens is not supported by the Ollama Cloud executor", Status: http.StatusNotImplemented}
+	case pluginabi.MethodExecutorHTTPRequest:
+		return nil, &pluginError{Code: pluginabi.ErrorCodeNotImplemented, Message: "executor.http_request is not implemented by the Ollama Cloud plugin", Status: http.StatusNotImplemented}
 	case pluginabi.MethodQuotaIdentifier:
 		return envelope(map[string]string{"identifier": providerID}, nil)
 	case pluginabi.MethodQuotaDescribe:
@@ -246,6 +299,7 @@ func fetch(raw []byte) ([]byte, error) {
 func windowBucket(name string, w quotaWindow) pluginapi.QuotaBucket {
 	return pluginapi.QuotaBucket{Window: name, RemainingFraction: w.RemainingPercent / 100, ResetTime: w.ResetsAt, Description: fmt.Sprintf("%.1f%% remaining", w.RemainingPercent)}
 }
+
 type localClient struct{}
 
 func (localClient) Do(ctx context.Context, r pluginapi.HTTPRequest) (pluginapi.HTTPResponse, error) {

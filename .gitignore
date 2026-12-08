@@ -1,0 +1,4 @@
+# artefatos de build: os .so crus ficam fora, os .zip do release entram
+dist/*.so
+dist/*.h
+store-work/
